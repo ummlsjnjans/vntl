@@ -1,0 +1,7 @@
+﻿ct2_int8/model.bin
+*.gguf
+hf_model/
+vntl-Q4_K_M.gguf
+model-f16.gguf
+__pycache__/
+*.pyc
