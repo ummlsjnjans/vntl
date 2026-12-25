@@ -15,10 +15,11 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install Python deps
+      - name: Install deps (fix httpx / sentence-transformers conflict)
         run: |
           pip install --upgrade pip
-          pip install torch numpy safetensors sacrebleu sentence-transformers huggingface_hub datasets
+          pip install "huggingface_hub>=1.31.0,<3.0.0" "sentence-transformers>=5.2.2" httpx
+          pip install torch numpy safetensors sacrebleu datasets
 
       - name: Reassemble model.bin & extract sanitized HF weights
         run: |
@@ -61,10 +62,17 @@ jobs:
       - name: Benchmark speed + VNTL translation quality (no ADB)
         run: |
           python - << 'PY'
-          import json, time, subprocess, pathlib, re, statistics
+          import json, time, subprocess, pathlib, re, statistics, sys
           import sacrebleu
-          from sentence_transformers import SentenceTransformer, util
           from datasets import load_dataset
+
+          # Lazy import so missing deps fail with a clear message instead of crashing mid-run
+          try:
+              from sentence_transformers import SentenceTransformer, util
+              ST_OK = True
+          except Exception as e:
+              print(f"WARN: sentence_transformers unavailable ({e}); skipping cosine accuracy", flush=True)
+              ST_OK = False
 
           model = "vntl-Q4_K_M.gguf"
           cli = "./llama.cpp/build/bin/llama-cli"
@@ -75,8 +83,7 @@ jobs:
               "Translate Japanese to English: 桜乃「お兄ちゃん、おはよう」",
           ]
 
-          latencies = []
-          outputs = []
+          latencies, outputs = [], []
           for prompt in sample_prompts:
               t0 = time.perf_counter()
               res = subprocess.run(
@@ -86,20 +93,20 @@ jobs:
               latencies.append(time.perf_counter() - t0)
               outputs.append(res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "")
 
-          # Load VNTL sample for quality scoring if available
-          chrf_score = None
-          cosine_score = None
+          chrf_score, cosine_score = None, None
           try:
               ds = load_dataset("lmg-anon/VNTL-v3.1-1k", split="val")
               hyps, refs = [], []
               for i, row in enumerate(ds):
-                  if i >= 10: break
-                  text = row["text"]
-                  pairs = re.findall(r'<<JAPANESE>>\s*(.*?)\s*<<ENGLISH>>\s*(.*?)\s*(?:</s>|(?=<<JAPANESE>>)|$)', text, re.S)
-                  if not pairs: continue
+                  if i >= 10:
+                      break
+                  pairs = re.findall(r'<<JAPANESE>>\s*(.*?)\s*<<ENGLISH>>\s*(.*?)\s*(?:</s>|(?=<<JAPANESE>>)|$)', row["text"], re.S)
+                  if not pairs:
+                      continue
                   ja, en = pairs[-1]
-                  ja = " ".join(ja.split()); en = " ".join(en.split())
-                  if len(ja) < 2 or len(en) < 2: continue
+                  ja, en = " ".join(ja.split()), " ".join(en.split())
+                  if len(ja) < 2 or len(en) < 2:
+                      continue
                   res = subprocess.run(
                       [cli, "-m", model, "-p", f"Translate Japanese to English: {ja}", "-n", "48", "--temp", "0", "--no-display-prompt"],
                       capture_output=True, text=True
@@ -108,14 +115,15 @@ jobs:
                   refs.append(en)
               if hyps and refs:
                   chrf_score = sacrebleu.corpus_chrf(hyps, [refs]).score
-                  emb = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
-                  sims = util.pairwise_cos_sim(
-                      emb.encode(hyps, convert_to_tensor=True),
-                      emb.encode(refs, convert_to_tensor=True)
-                  ).diag().cpu().numpy()
-                  cosine_score = float((sims * (sims > 0.5)).mean())
+                  if ST_OK:
+                      emb = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
+                      sims = util.pairwise_cos_sim(
+                          emb.encode(hyps, convert_to_tensor=True),
+                          emb.encode(refs, convert_to_tensor=True)
+                      ).diag().cpu().numpy()
+                      cosine_score = float((sims * (sims > 0.5)).mean())
           except Exception as e:
-              print("VNTL quality eval skipped:", e)
+              print("VNTL quality eval skipped:", e, flush=True)
 
           size_mb = round(pathlib.Path(model).stat().st_size / (1024 * 1024), 2)
           report = {
@@ -128,7 +136,7 @@ jobs:
               "sample_outputs": outputs,
           }
           pathlib.Path("benchmark_results.json").write_text(json.dumps(report, indent=2))
-          print(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2), flush=True)
           PY
 
       - name: Upload GGUF + benchmark
