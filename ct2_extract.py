@@ -70,13 +70,17 @@ def sanitize(arr):
 def dequantize(name, variables):
     w = variables[name]
     scale = None
-    for cand in [name + "_scale",
-                 (name[:-7] + "/weight_scale") if name.endswith("/weight") else "",
-                 (name[:-7] + "/scale") if name.endswith("/weight") else ""]:
+    for cand in [
+        name + "_scale",
+        (name[:-7] + "/weight_scale") if name.endswith("/weight") else "",
+        (name[:-7] + "/scale") if name.endswith("/weight") else ""
+    ]:
         if cand and cand in variables:
-            scale = variables[cand]; break
+            scale = variables[cand]
+            break
     if scale is not None and w.dtype in (np.int8, np.int16, np.int32):
-        wf = w.astype(n        zp = variables.get(name + "_zero_point")
+        wf = w.astype(np.float32)
+        zp = variables.get(name + "_zero_point")
         if zp is not None:
             wf = wf - np.asarray(zp, dtype=np.float32)
         s = sanitize(scale)
@@ -87,8 +91,10 @@ def dequantize(name, variables):
         elif s.shape == wf.shape:
             wf *= s
         else:
-            try: wf *= s.reshape(-1, 1)
-            except Exception: wf *= float(s.reshape(-1)[0])
+            try:
+                wf *= s.reshape(-1, 1)
+            except Exception:
+                wf *= float(s.reshape(-1)[0])
         return sanitize(wf)
     return sanitize(w)
 
@@ -116,7 +122,8 @@ def main():
     layers = {}
     for k in deq:
         m = re.search(r"layer_(\d+)/", k)
-        if m: layers.setdefault(int(m.group(1)), []).append(k)
+        if m:
+            layers.setdefault(int(m.group(1)), []).append(k)
     num_layers = len(layers)
 
     sample_keys = layers.get(0, list(deq.keys()))
@@ -131,7 +138,8 @@ def main():
     hf = {"model.embed_tokens.weight": deq[emb_key]}
     for cand in ["decoder/project/layer_norm/weight", "decoder/layer_norm/weight", "project/layer_norm/weight"]:
         if cand in deq:
-            hf["model.norm.weight"] = deq[cand]; break
+            hf["model.norm.weight"] = deq[cand]
+            break
 
     for li in sorted(layers):
         keys = layers[li]
@@ -161,7 +169,8 @@ def main():
         nks = [k for k in keys if "norm" in k.lower() and k.endswith("/weight")]
         for idx, k in enumerate(nks):
             t = deq[k]
-            if abs(float(t.mean())) > 0.5: t = t - 1.0
+            if abs(float(t.mean())) > 0.5:
+                t = t - 1.0
             if idx == 0:
                 hf[f"model.layers.{li}.input_layernorm.weight"] = sanitize(t)
             elif idx == 1:
@@ -191,7 +200,8 @@ def main():
         json.dump(cfg, f, indent=2)
     for fn in ["tokenizer.json", "tokenizer_config.json", "shared_vocabulary.json", "parity.json"]:
         p = os.path.join("ct2_int8", fn)
-        if os.path.exists(p): shutil.copy2(p, os.path.join(args.output_dir, fn))
+        if os.path.exists(p):
+            shutil.copy2(p, os.path.join(args.output_dir, fn))
     print(f"DONE: {len(out_sd)} tensors -> {args.output_dir}")
 
 if __name__ == "__main__":
