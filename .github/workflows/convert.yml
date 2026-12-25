@@ -1,16 +1,18 @@
-﻿name: VNTL Convert GGUF + Benchmark
+name: VNTL Convert GGUF
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
 permissions:
   contents: write
 
 jobs:
-  convert-and-bench:
+  convert:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -49,7 +51,7 @@ jobs:
             pip install -r requirements.txt
           fi
           cmake -B build -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target llama-quantize llama-cli -j $(nproc)
+          cmake --build build --target llama-quantize -j $(nproc)
 
       - name: Convert HF -> GGUF F16 -> Q4_K_M
         run: |
@@ -58,92 +60,16 @@ jobs:
           python llama.cpp/convert_hf_to_gguf.py ./hf_model --outtype f16 --outfile model-f16.gguf
           ./llama.cpp/build/bin/llama-quantize model-f16.gguf vntl-Q4_K_M.gguf Q4_K_M
 
-      - name: Install consistent benchmark deps (after llama.cpp)
-        run: |
-          pip install -U "huggingface_hub>=1.31.0,<3.0.0" "datasets" "sentence-transformers>=5.2.2" httpx sacrebleu
-
-      - name: Benchmark speed + VNTL translation quality (no ADB)
-        run: |
-          python - << 'PY'
-          import json, time, subprocess, pathlib, re, statistics
-          import sacrebleu
-
-          model = "vntl-Q4_K_M.gguf"
-          cli = "./llama.cpp/build/bin/llama-cli"
-          sample_prompts = [
-              "Translate Japanese to English: おはようございます。",
-              "Translate Japanese to English: ありがとうございます。",
-              "Translate Japanese to English: 今日はいい天気ですね。",
-              "Translate Japanese to English: 桜乃「お兄ちゃん、おはよう」",
-          ]
-
-          latencies, outputs = [], []
-          for prompt in sample_prompts:
-              t0 = time.perf_counter()
-              res = subprocess.run(
-                  [cli, "-m", model, "-p", prompt, "-n", "48", "--temp", "0", "--no-display-prompt"],
-                  capture_output=True, text=True, check=True
-              )
-              latencies.append(time.perf_counter() - t0)
-              outputs.append(res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "")
-
-          chrf_score, cosine_score = None, None
-          try:
-              from datasets import load_dataset
-              ds = load_dataset("lmg-anon/VNTL-v3.1-1k", split="val")
-              hyps, refs = [], []
-              for i, row in enumerate(ds):
-                  if i >= 10: break
-                  pairs = re.findall(r'<<JAPANESE>>\s*(.*?)\s*<<ENGLISH>>\s*(.*?)\s*(?:</s>|(?=<<JAPANESE>>)|$)', row["text"], re.S)
-                  if not pairs: continue
-                  ja, en = pairs[-1]
-                  ja, en = " ".join(ja.split()), " ".join(en.split())
-                  if len(ja) < 2 or len(en) < 2: continue
-                  res = subprocess.run(
-                      [cli, "-m", model, "-p", f"Translate Japanese to English: {ja}", "-n", "48", "--temp", "0", "--no-display-prompt"],
-                      capture_output=True, text=True
-                  )
-                  hyps.append(res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "")
-                  refs.append(en)
-              if hyps and refs:
-                  chrf_score = sacrebleu.corpus_chrf(hyps, [refs]).score
-                  from sentence_transformers import SentenceTransformer, util
-                  emb = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
-                  sims = util.pairwise_cos_sim(
-                      emb.encode(hyps, convert_to_tensor=True),
-                      emb.encode(refs, convert_to_tensor=True)
-                  ).diag().cpu().numpy()
-                  cosine_score = float((sims * (sims > 0.5)).mean())
-          except Exception as e:
-              print("VNTL quality eval skipped:", e, flush=True)
-
-          size_mb = round(pathlib.Path(model).stat().st_size / (1024 * 1024), 2)
-          report = {
-              "model": model,
-              "size_mb": size_mb,
-              "avg_latency_sec": round(statistics.mean(latencies), 3),
-              "samples_per_sec": round(len(latencies) / sum(latencies), 2),
-              "vntl_chrf": chrf_score,
-              "vntl_cosine_accuracy": cosine_score,
-              "sample_outputs": outputs,
-          }
-          pathlib.Path("benchmark_results.json").write_text(json.dumps(report, indent=2))
-          print(json.dumps(report, indent=2), flush=True)
-          PY
-
-      - name: Upload GGUF + benchmark
+      - name: Upload GGUF
         uses: actions/upload-artifact@v4
         with:
-          name: vntl-gguf-and-benchmark
-          path: |
-            vntl-Q4_K_M.gguf
-            benchmark_results.json
+          name: vntl-gguf
+          path: vntl-Q4_K_M.gguf
+          if-no-files-found: error
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1-${{ github.run_number }}
-          name: VNTL GGUF Q4_K_M + Benchmark
-          files: |
-            vntl-Q4_K_M.gguf
-            benchmark_results.json
+          name: VNTL GGUF Q4_K_M
+          files: vntl-Q4_K_M.gguf
