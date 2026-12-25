@@ -76,8 +76,7 @@ def dequantize(name, variables):
         (name[:-7] + "/scale") if name.endswith("/weight") else ""
     ]:
         if cand and cand in variables:
-            scale = variables[cand]
-            break
+            scale = variables[cand]; break
     if scale is not None and w.dtype in (np.int8, np.int16, np.int32):
         wf = w.astype(np.float32)
         zp = variables.get(name + "_zero_point")
@@ -91,10 +90,8 @@ def dequantize(name, variables):
         elif s.shape == wf.shape:
             wf *= s
         else:
-            try:
-                wf *= s.reshape(-1, 1)
-            except Exception:
-                wf *= float(s.reshape(-1)[0])
+            try: wf *= s.reshape(-1, 1)
+            except Exception: wf *= float(s.reshape(-1)[0])
         return sanitize(wf)
     return sanitize(w)
 
@@ -122,8 +119,7 @@ def main():
     layers = {}
     for k in deq:
         m = re.search(r"layer_(\d+)/", k)
-        if m:
-            layers.setdefault(int(m.group(1)), []).append(k)
+        if m: layers.setdefault(int(m.group(1)), []).append(k)
     num_layers = len(layers)
 
     sample_keys = layers.get(0, list(deq.keys()))
@@ -131,15 +127,26 @@ def main():
     inter_size = deq[ffn_keys[0]].shape[0] if ffn_keys else hidden_size * 4
 
     attn_keys = sorted([k for k in sample_keys if "self_attention/linear_" in k and k.endswith("/weight")])
-    q_out = deq[attn_keys[0]].shape[0]
-    kv_out = deq[attn_keys[1]].shape[0] if len(attn_keys) >= 2 else q_out
-    num_heads, num_kv_heads, head_dim = infer_heads(q_out, kv_out, hidden_size)
+    if len(attn_keys) >= 4:
+        q_out = deq[attn_keys[0]].shape[0]
+        kv_out = deq[attn_keys[1]].shape[0]
+        num_heads, num_kv_heads, head_dim = infer_heads(q_out, kv_out, hidden_size)
+    else:
+        total_qkv = deq[attn_keys[0]].shape[0]
+        w_o = deq[attn_keys[1]]
+        if w_o.shape[0] == hidden_size:
+            q_out = w_o.shape[1]
+        elif w_o.shape[1] == hidden_size:
+            q_out = w_o.shape[0]
+        else:
+            q_out = total_qkv // 3
+        kv_out = max(1, (total_qkv - q_out) // 2)
+        num_heads, num_kv_heads, head_dim = infer_heads(q_out, kv_out, hidden_size)
 
     hf = {"model.embed_tokens.weight": deq[emb_key]}
     for cand in ["decoder/project/layer_norm/weight", "decoder/layer_norm/weight", "project/layer_norm/weight"]:
         if cand in deq:
-            hf["model.norm.weight"] = deq[cand]
-            break
+            hf["model.norm.weight"] = deq[cand]; break
 
     for li in sorted(layers):
         keys = layers[li]
@@ -150,7 +157,7 @@ def main():
             hf[f"{prefix}.k_proj.weight"] = deq[aks[1]]
             hf[f"{prefix}.v_proj.weight"] = deq[aks[2]]
             hf[f"{prefix}.o_proj.weight"] = deq[aks[3]]
-        elif len(aks) >= 2:
+        else:
             w = deq[aks[0]]
             hf[f"{prefix}.q_proj.weight"] = w[:q_out]
             hf[f"{prefix}.k_proj.weight"] = w[q_out:q_out+kv_out]
@@ -169,8 +176,7 @@ def main():
         nks = [k for k in keys if "norm" in k.lower() and k.endswith("/weight")]
         for idx, k in enumerate(nks):
             t = deq[k]
-            if abs(float(t.mean())) > 0.5:
-                t = t - 1.0
+            if abs(float(t.mean())) > 0.5: t = t - 1.0
             if idx == 0:
                 hf[f"model.layers.{li}.input_layernorm.weight"] = sanitize(t)
             elif idx == 1:
@@ -179,13 +185,13 @@ def main():
     cfg = {
         "architectures": ["GemmaForCausalLM"],
         "model_type": "gemma",
-        "vocab_size": vocab_size,
-        "hidden_size": hidden_size,
-        "intermediate_size": inter_size,
-        "num_hidden_layers": num_layers,
-        "num_attention_heads": num_heads,
-        "num_key_value_heads": num_kv_heads,
-        "head_dim": head_dim,
+        "vocab_size": int(vocab_size),
+        "hidden_size": int(hidden_size),
+        "intermediate_size": int(inter_size),
+        "num_hidden_layers": int(num_layers),
+        "num_attention_heads": int(num_heads),
+        "num_key_value_heads": int(num_kv_heads),
+        "head_dim": int(head_dim),
         "hidden_activation": "gelu_pytorch_tanh",
         "rms_norm_eps": 1e-6,
         "max_position_embeddings": 8192,
@@ -194,14 +200,17 @@ def main():
     }
 
     os.makedirs(args.output_dir, exist_ok=True)
-    out_sd = {k: torch.from_numpy(sanitize(v)).to(torch.float16).contiguous() for k, v in hf.items()}
+    out_sd = {}
+    for k, v in hf.items():
+        t = torch.from_numpy(sanitize(v)).to(torch.float16).contiguous()
+        if t.numel() > 0:
+            out_sd[k] = t
     save_file(out_sd, os.path.join(args.output_dir, "model.safetensors"))
     with open(os.path.join(args.output_dir, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
     for fn in ["tokenizer.json", "tokenizer_config.json", "shared_vocabulary.json", "parity.json"]:
         p = os.path.join("ct2_int8", fn)
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(args.output_dir, fn))
+        if os.path.exists(p): shutil.copy2(p, os.path.join(args.output_dir, fn))
     print(f"DONE: {len(out_sd)} tensors -> {args.output_dir}")
 
 if __name__ == "__main__":
