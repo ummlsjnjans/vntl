@@ -1,0 +1,12 @@
+{
+  "add_source_bos": false,
+  "add_source_eos": false,
+  "bos_token": "<bos>",
+  "ctranslate2_version": "4.9.5",
+  "decoder_start_token": "<bos>",
+  "eos_token": "<eos>",
+  "layer_norm_epsilon": 1e-06,
+  "loader": "T5Gemma2Loader",
+  "multi_query_attention": false,
+  "unk_token": "<unk>"
+}
